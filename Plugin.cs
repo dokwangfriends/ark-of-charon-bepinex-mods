@@ -1,0 +1,274 @@
+﻿using System;
+using System.Runtime.InteropServices;
+using BepInEx;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using Il2CppSystem.Reflection;
+using UnityEngine;
+using Il2CppObject = Il2CppSystem.Object;
+
+namespace ArkFirstPlugin;
+
+[BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
+public class Plugin : BasePlugin
+{
+    internal static new ManualLogSource Log;
+    private SelectionWatcher watcher;
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    internal static bool EndKeyIsDown => GetAsyncKeyState(0x23) < 0;
+
+    public override void Load()
+    {
+        Log = base.Log;
+        Log.LogInfo("EP03 READY");
+        watcher = AddComponent<SelectionWatcher>();
+    }
+
+    public override bool Unload()
+    {
+        if (watcher)
+        {
+            watcher.enabled = false;
+            UnityEngine.Object.Destroy(watcher);
+        }
+        return true;
+    }
+}
+
+// End 입력과 게임 객체 접근을 모두 Unity 메인 스레드에서 처리한다.
+public sealed class SelectionWatcher : MonoBehaviour
+{
+    private readonly ResidentSelection selection = new ResidentSelection();
+    private bool endWasReleased;
+    private uint? lastLoggedId;
+    private float retryAt;
+
+    public SelectionWatcher(IntPtr pointer) : base(pointer) { }
+
+    public void LateUpdate()
+    {
+        bool focused = Application.isFocused;
+        bool down = focused && Plugin.EndKeyIsDown;
+        bool pressed = down && endWasReleased;
+        endWasReleased = focused && !down;
+
+        if (pressed)
+            Plugin.Log.LogInfo("[KEY] End detected");
+        else if (Time.unscaledTime < retryAt)
+            return;
+
+        try
+        {
+            uint? current = selection.ReadSelectedId(pressed);
+            if (current.HasValue && current != lastLoggedId)
+                Plugin.Log.LogInfo($"[SELECT] ActorId={current}");
+            lastLoggedId = current;
+
+            if (pressed)
+            {
+                if (current.HasValue)
+                    selection.ApplyZeroHp(current.Value);
+                else
+                    Plugin.Log.LogInfo("[HP] skipped: no resident selected");
+            }
+        }
+        catch (Exception e)
+        {
+            Plugin.Log.LogWarning($"[{(pressed ? "HP" : "SELECT")}] {e.GetBaseException().Message}");
+            retryAt = Time.unscaledTime + 2f;
+        }
+    }
+}
+
+internal sealed class ResidentSelection
+{
+    private const string PanelPath = "InGameUiSelectedInformationWindowUnit/WindowRoot";
+    private const BindingFlags Members =
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private GameObject panel;
+    private Component window;
+    private FieldInfo unitDataField;
+    private PropertyInfo selectedIdProperty;
+    private FieldInfo idValueField;
+    private PropertyInfo idValueProperty;
+    private float nextSearch;
+
+    internal uint? ReadSelectedId(bool findNow)
+    {
+        if (!panel || !panel.activeInHierarchy || !window)
+        {
+            if (!findNow && Time.unscaledTime < nextSearch)
+                return null;
+
+            nextSearch = Time.unscaledTime + 0.2f;
+            panel = GameObject.Find(PanelPath);
+            if (!panel)
+                return null;
+
+            window = panel.transform.parent.GetComponent("SelectedUnitInformationWindow");
+            if (!window)
+                throw new InvalidOperationException("SelectedUnitInformationWindow not found");
+        }
+
+        unitDataField ??= RequireField(window, "m_UnitData");
+        var data = unitDataField.GetValue(window);
+        if (data == null || data.GetIl2CppType().Name != "ResidentDataReadOnly")
+            return null;
+
+        selectedIdProperty ??= RequireProperty(data, "Id");
+        return ReadActorId(selectedIdProperty.GetValue(data, null));
+    }
+
+    private uint ReadActorId(Il2CppObject boxedId)
+    {
+        if (boxedId == null)
+            throw new InvalidOperationException("ActorId is missing");
+
+        if (idValueField == null && idValueProperty == null)
+        {
+            var type = boxedId.GetIl2CppType();
+            idValueField = type.GetField("<Id>k__BackingField", Members)
+                ?? type.GetField("_Id_k__BackingField", Members);
+            if (idValueField == null)
+                idValueProperty = RequireProperty(boxedId, "Id");
+        }
+
+        var value = idValueField != null
+            ? idValueField.GetValue(boxedId)
+            : idValueProperty.GetValue(boxedId, null);
+        return value.Unbox<uint>();
+    }
+
+    internal void ApplyZeroHp(uint selectedId)
+    {
+        var manager = ReadField(window, "m_UnitProvider");
+        var residents = ReadField(manager, "m_ResidentActors");
+        var list = residents.Cast<Il2CppSystem.Collections.IList>();
+        int count = residents.Cast<Il2CppSystem.Collections.ICollection>().Count;
+        Il2CppObject match = null;
+        for (int i = 0; i < count; i++)
+        {
+            var actor = list[i];
+            if (actor == null || ReadActorId(RequireProperty(actor, "Id").GetValue(actor, null)) != selectedId)
+                continue;
+
+            if (match != null)
+                throw new InvalidOperationException($"ActorId={selectedId}: more than one matching actor");
+            match = actor;
+        }
+        if (match == null)
+            throw new InvalidOperationException($"ActorId={selectedId}: no match among {count} residents");
+
+        Plugin.Log.LogInfo($"[MATCH] ActorId={selectedId}");
+        var status = FindStatus(match);
+        Plugin.Log.LogInfo($"[HOLDER] ActorId={selectedId} ResidentStatusComponent");
+        var hp = RequireProperty(status, "Hp");
+        if (hp.PropertyType.FullName != "System.Single" || !hp.CanRead || !hp.CanWrite)
+            throw new InvalidOperationException("ResidentStatusComponent.Hp must be a writable float");
+
+        float before = hp.GetValue(status, null).Unbox<float>();
+        if (!float.IsFinite(before))
+            throw new InvalidOperationException($"ActorId={selectedId}: invalid Hp={before}");
+        if (before <= 0f)
+        {
+            Plugin.Log.LogInfo($"[HP] skipped: ActorId={selectedId} Hp={before}");
+            return;
+        }
+
+        // 게임의 Single 형식으로 박싱한 0을 현재 Hp의 setter에 전달한다.
+        var zero = Il2CppSystem.Activator.CreateInstance(hp.PropertyType);
+        if (ReadSelectedId(true) != selectedId)
+        {
+            Plugin.Log.LogInfo("[HP] skipped: selection changed");
+            return;
+        }
+
+        hp.SetValue(status, zero, null);
+        try
+        {
+            float after = hp.GetValue(status, null).Unbox<float>();
+            if (after == 0f)
+                Plugin.Log.LogInfo($"[HP] ActorId={selectedId} Hp={before} -> 0");
+            else
+                Plugin.Log.LogWarning($"[HP] ActorId={selectedId} requested 0, read back {after}");
+        }
+        catch (Exception e)
+        {
+            Plugin.Log.LogWarning($"[HP] ActorId={selectedId} setter returned; readback unavailable: {e.GetBaseException().Message}");
+        }
+    }
+
+    private static Il2CppObject FindStatus(Il2CppObject actor)
+    {
+        var collection = ReadField(actor, "m_Collection");
+        var components = ReadField(collection, "m_Components");
+        var snapshot = CopyComponents(components);
+        Il2CppObject status = null;
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            var component = snapshot.GetValue(i);
+            if (component == null || component.GetIl2CppType().FullName != "Chocolate.Units.AreaDamageReciever")
+                continue;
+
+            var holder = ReadField(component, "m_StatusHolder");
+            if (holder.GetIl2CppType().FullName != "Chocolate.Units.ResidentStatusComponent")
+                throw new InvalidOperationException("AreaDamageReciever has an unexpected status holder");
+            if (status != null && status.Pointer != holder.Pointer)
+                throw new InvalidOperationException("Actor has more than one resident status holder");
+            status = holder;
+        }
+        return status ?? throw new InvalidOperationException("AreaDamageReciever / ResidentStatusComponent not found");
+    }
+
+    private static Il2CppSystem.Array CopyComponents(Il2CppObject set)
+    {
+        var setType = set.GetIl2CppType();
+        var countProperty = RequireProperty(set, "Count");
+        int count = countProperty.GetValue(set, null).Unbox<int>();
+        var elementType = setType.GetGenericArguments()[0];
+        var snapshot = Il2CppSystem.Array.CreateInstance(elementType, count);
+        var arrayType = snapshot.GetIl2CppType();
+
+        // 게임의 실제 IComponent[] 형식으로 HashSet.CopyTo를 호출한다.
+        var copy = setType.GetMethod("CopyTo", new[] { arrayType });
+        if (copy != null)
+        {
+            copy.Invoke(set, new Il2CppObject[] { snapshot });
+        }
+        else
+        {
+            // 일부 게임 빌드에는 시작 인덱스를 받는 오버로드만 남는다.
+            copy = setType.GetMethod("CopyTo", new[] { arrayType, countProperty.PropertyType })
+                ?? throw new MissingMethodException(setType.FullName, "CopyTo(T[]) / CopyTo(T[], Int32)");
+            var indexZero = Il2CppSystem.Activator.CreateInstance(countProperty.PropertyType);
+            copy.Invoke(set, new Il2CppObject[] { snapshot, indexZero });
+        }
+
+        if (countProperty.GetValue(set, null).Unbox<int>() != count)
+            throw new InvalidOperationException("Component count changed during CopyTo; Hp was not applied");
+        return snapshot;
+    }
+
+    private static FieldInfo RequireField(Il2CppObject owner, string name)
+    {
+        for (var type = owner.GetIl2CppType(); type != null; type = type.BaseType)
+        {
+            var field = type.GetField(name, Members | BindingFlags.DeclaredOnly);
+            if (field != null)
+                return field;
+        }
+        throw new MissingFieldException(owner.GetIl2CppType().FullName, name);
+    }
+
+    private static Il2CppObject ReadField(Il2CppObject owner, string name) =>
+        RequireField(owner, name).GetValue(owner)
+        ?? throw new InvalidOperationException($"{owner.GetIl2CppType().Name}.{name} is null");
+
+    private static PropertyInfo RequireProperty(Il2CppObject owner, string name) =>
+        owner.GetIl2CppType().GetProperty(name, Members)
+        ?? throw new MissingMemberException(owner.GetIl2CppType().FullName, name);
+}

@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>ArkFirstPlugin</AssemblyName>
+    <Product>My first plugin</Product>
+    <Version>1.0.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <RestoreAdditionalProjectSources>
+      https://api.nuget.org/v3/index.json;
+      https://nuget.bepinex.dev/v3/index.json;
+      https://nuget.samboy.dev/v3/index.json
+    </RestoreAdditionalProjectSources>
+    <RootNamespace>ArkFirstPlugin</RootNamespace>
+    <LocalLib>$(MSBuildProjectDirectory)\lib</LocalLib>
+    <InteropDir Condition="'$(ArkOfCharonDir)' != ''">$(ArkOfCharonDir)\BepInEx\interop</InteropDir>
+    <InteropDir Condition="'$(InteropDir)' == '' and Exists('$(LocalLib)\UnityEngine.CoreModule.dll') and Exists('$(LocalLib)\Il2Cppmscorlib.dll')">$(LocalLib)</InteropDir>
+    <InteropDir Condition="'$(InteropDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\Ark of Charon\BepInEx\interop</InteropDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.*" IncludeAssets="compile" />
+    <PackageReference Include="BepInEx.PluginInfoProps" Version="2.*" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(InteropDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2Cppmscorlib">
+      <HintPath>$(InteropDir)\Il2Cppmscorlib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CheckArkInterop" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(InteropDir)\UnityEngine.CoreModule.dll') Or !Exists('$(InteropDir)\Il2Cppmscorlib.dll')"
+           Text="게임 참조 DLL을 찾지 못했습니다. 확인한 폴더: $(InteropDir) | 필요한 파일: UnityEngine.CoreModule.dll, Il2Cppmscorlib.dll | Steam의 로컬 파일 탐색에서 ArkOfCharon.exe가 있는 폴더를 확인하고 PowerShell의 $env:ArkOfCharonDir에 그 폴더 경로를 지정하세요." />
+  </Target>
+</Project>
