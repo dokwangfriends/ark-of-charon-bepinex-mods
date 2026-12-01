@@ -1,5 +1,9 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
+using CoreEnergy = Chocolate.Common.Map.CoreEnergy;
+using CoreEnergyManager = Chocolate.Map.CoreEnergyManager;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using BepInEx;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
@@ -41,10 +45,7 @@ public class Plugin : BasePlugin
 // End 입력과 게임 객체 접근을 모두 Unity 메인 스레드에서 처리한다.
 public sealed class SelectionWatcher : MonoBehaviour
 {
-    private readonly ResidentSelection selection = new ResidentSelection();
     private bool endWasReleased;
-    private uint? lastLoggedId;
-    private float retryAt;
 
     public SelectionWatcher(IntPtr pointer) : base(pointer) { }
 
@@ -55,30 +56,28 @@ public sealed class SelectionWatcher : MonoBehaviour
         bool pressed = down && endWasReleased;
         endWasReleased = focused && !down;
 
-        if (pressed)
-            Plugin.Log.LogInfo("[KEY] End detected");
-        else if (Time.unscaledTime < retryAt)
+        if (!pressed)
             return;
 
+        Plugin.Log.LogInfo("[KEY] End detected");
         try
         {
-            uint? current = selection.ReadSelectedId(pressed);
-            if (current.HasValue && current != lastLoggedId)
-                Plugin.Log.LogInfo($"[SELECT] ActorId={current}");
-            lastLoggedId = current;
-
-            if (pressed)
+            var selection = new ResidentSelection();
+            uint? current = selection.ReadSelectedId();
+            if (current.HasValue)
             {
-                if (current.HasValue)
-                    selection.ApplyZeroHp(current.Value);
-                else
-                    Plugin.Log.LogInfo("[HP] skipped: no resident selected");
+                Plugin.Log.LogInfo($"[SELECT] ActorId={current.Value}");
+                selection.ApplyZeroHp(current.Value);
+            }
+            else
+            {
+                Plugin.Log.LogInfo("[SOUL] No resident selected; filling souls");
+                SoulStones.FillToMax();
             }
         }
         catch (Exception e)
         {
-            Plugin.Log.LogWarning($"[{(pressed ? "HP" : "SELECT")}] {e.GetBaseException().Message}");
-            retryAt = Time.unscaledTime + 2f;
+            Plugin.Log.LogWarning($"[END] {e.GetBaseException().Message}");
         }
     }
 }
@@ -89,35 +88,25 @@ internal sealed class ResidentSelection
     private const BindingFlags Members =
         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private GameObject panel;
     private Component window;
     private FieldInfo unitDataField;
     private PropertyInfo selectedIdProperty;
     private FieldInfo idValueField;
     private PropertyInfo idValueProperty;
-    private float nextSearch;
-
-    internal uint? ReadSelectedId(bool findNow)
+    internal uint? ReadSelectedId()
     {
-        if (!panel || !panel.activeInHierarchy || !window)
-        {
-            if (!findNow && Time.unscaledTime < nextSearch)
-                return null;
+        var panel = GameObject.Find(PanelPath);
+        if (!panel)
+            return null;
 
-            nextSearch = Time.unscaledTime + 0.2f;
-            panel = GameObject.Find(PanelPath);
-            if (!panel)
-                return null;
-
-            window = panel.transform.parent.GetComponent("SelectedUnitInformationWindow");
-            if (!window)
-                throw new InvalidOperationException("SelectedUnitInformationWindow not found");
-        }
+        window = panel.transform.parent.GetComponent("SelectedUnitInformationWindow");
+        if (!window)
+            throw new InvalidOperationException("SelectedUnitInformationWindow not found");
 
         unitDataField ??= RequireField(window, "m_UnitData");
         var data = unitDataField.GetValue(window);
         if (data == null || data.GetIl2CppType().Name != "ResidentDataReadOnly")
-            return null;
+            throw new InvalidOperationException("Unit panel is open but the resident cannot be identified; End skipped.");
 
         selectedIdProperty ??= RequireProperty(data, "Id");
         return ReadActorId(selectedIdProperty.GetValue(data, null));
@@ -181,12 +170,13 @@ internal sealed class ResidentSelection
 
         // 게임의 Single 형식으로 박싱한 0을 현재 Hp의 setter에 전달한다.
         var zero = Il2CppSystem.Activator.CreateInstance(hp.PropertyType);
-        if (ReadSelectedId(true) != selectedId)
+        if (ReadSelectedId() != selectedId)
         {
             Plugin.Log.LogInfo("[HP] skipped: selection changed");
             return;
         }
 
+        Plugin.Log.LogInfo($"[HP] ActorId={selectedId} applying Hp=0 (before {before})");
         hp.SetValue(status, zero, null);
         try
         {
@@ -271,4 +261,70 @@ internal sealed class ResidentSelection
     private static PropertyInfo RequireProperty(Il2CppObject owner, string name) =>
         owner.GetIl2CppType().GetProperty(name, Members)
         ?? throw new MissingMemberException(owner.GetIl2CppType().FullName, name);
+}
+
+internal static class SoulStones
+{
+    internal static void FillToMax()
+    {
+        CoreEnergyManager manager = null;
+        var instances = Resources.FindObjectsOfTypeAll(Il2CppType.Of<CoreEnergyManager>());
+        foreach (var instance in instances)
+        {
+            var candidate = instance.Cast<CoreEnergyManager>();
+            if (candidate.name != "InGameProvider" || !candidate.gameObject.activeInHierarchy)
+                continue;
+            if (manager != null)
+                throw new InvalidOperationException("Multiple active CoreEnergyManager instances found.");
+            manager = candidate;
+        }
+
+        if (manager == null)
+        {
+            Plugin.Log.LogInfo("[SOUL] Load a game first.");
+            return;
+        }
+
+        var amounts = manager.m_Energies;
+        if (amounts == null || amounts.Count == 0)
+        {
+            Plugin.Log.LogInfo("[SOUL] Soul inventory is not ready.");
+            return;
+        }
+
+        // 게임 로그에서 확인한 AddEnergy(CoreEnergy, Int32 ByRef)만 호출한다.
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+        var addEnergy = typeof(CoreEnergyManager).GetMethod("AddEnergy", flags, null,
+            new[] { typeof(CoreEnergy), typeof(int).MakeByRefType() }, null)
+            ?? throw new MissingMethodException(typeof(CoreEnergyManager).FullName, "AddEnergy(CoreEnergy, ref int)");
+
+        // 수량이 바뀌면 사전의 열거 상태도 바뀔 수 있으므로 키만 먼저 복사한다.
+        var keys = new Il2CppReferenceArray<CoreEnergy>(amounts.Count);
+        amounts.Keys.CopyTo(keys, 0);
+        int full = 0;
+        foreach (var key in keys)
+        {
+            try
+            {
+                int before = manager.m_Energies[key];
+                int limit = key.MaxEnergy;
+                if (before < 0 || limit <= 0)
+                    throw new InvalidOperationException($"Unexpected amount or maximum: {before}/{limit}");
+
+                if (before < limit)
+                    addEnergy.Invoke(manager, new object[] { key, limit - before });
+
+                int after = manager.m_Energies[key];
+                if (after >= limit)
+                    full++;
+                Plugin.Log.LogInfo($"[SOUL] {key.name}: {before} -> {after} (max {limit})");
+            }
+            catch (Exception error)
+            {
+                Plugin.Log.LogWarning($"[SOUL] {key?.name}: {error.GetBaseException().Message}");
+            }
+        }
+        Plugin.Log.LogInfo($"[SOUL] Full: {full}/{keys.Length}");
+    }
 }
