@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Chocolate.Common.Rendering;
 using CoreEnergy = Chocolate.Common.Map.CoreEnergy;
 using CoreEnergyManager = Chocolate.Map.CoreEnergyManager;
 using Il2CppInterop.Runtime;
@@ -23,11 +24,13 @@ public class Plugin : BasePlugin
     private static extern short GetAsyncKeyState(int virtualKey);
 
     internal static bool EndKeyIsDown => GetAsyncKeyState(0x23) < 0;
+    internal static bool HomeKeyIsDown => GetAsyncKeyState(0x24) < 0;
 
     public override void Load()
     {
         Log = base.Log;
-        Log.LogInfo("EP03 READY");
+        Log.LogInfo("[EP08] Ready. Home: toggle dowsing; End: resident / soul stones.");
+        RelicSparkleColor.Install();
         watcher = AddComponent<SelectionWatcher>();
     }
 
@@ -38,16 +41,20 @@ public class Plugin : BasePlugin
             watcher.enabled = false;
             UnityEngine.Object.Destroy(watcher);
         }
+        RelicSparkleColor.Uninstall();
         return true;
     }
 }
 
-// End 입력과 게임 객체 접근을 모두 Unity 메인 스레드에서 처리한다.
+// 게임 창에 포커스가 있을 때 키를 눌렀는지 Unity 메인 스레드에서 확인한다.
 public sealed class SelectionWatcher : MonoBehaviour
 {
     private bool endWasReleased;
+    private bool homeWasReleased;
 
     public SelectionWatcher(IntPtr pointer) : base(pointer) { }
+
+    public void Start() => RelicSparkleColor.ApplyToLoadedSettings();
 
     public void LateUpdate()
     {
@@ -55,6 +62,12 @@ public sealed class SelectionWatcher : MonoBehaviour
         bool down = focused && Plugin.EndKeyIsDown;
         bool pressed = down && endWasReleased;
         endWasReleased = focused && !down;
+
+        bool homeDown = focused && Plugin.HomeKeyIsDown;
+        bool homePressed = homeDown && homeWasReleased;
+        homeWasReleased = focused && !homeDown;
+        if (homePressed)
+            ToggleDowsing();
 
         if (!pressed)
             return;
@@ -78,6 +91,43 @@ public sealed class SelectionWatcher : MonoBehaviour
         catch (Exception e)
         {
             Plugin.Log.LogWarning($"[END] {e.GetBaseException().Message}");
+        }
+    }
+
+    private static void ToggleDowsing()
+    {
+        try
+        {
+            var manager = ChocolateRendererManager.Instance;
+            if (manager == null || manager.Controller == null ||
+                !manager.QueryInterface<ITwinkle>(out var twinkle) || twinkle == null)
+            {
+                Plugin.Log.LogInfo("[HOME] 현재 맵에서 다우징을 사용할 수 없습니다.");
+                return;
+            }
+
+            var component = twinkle.TryCast<TwinkleComponent>();
+            if (component == null)
+            {
+                Plugin.Log.LogWarning("[HOME] TwinkleComponent를 찾지 못했습니다.");
+                return;
+            }
+
+            bool before = twinkle.IsEnabledDowsing;
+            component._IsEnabledDowsing_k__BackingField = !before;
+            bool after = twinkle.IsEnabledDowsing;
+            if (after == before)
+                Plugin.Log.LogWarning($"[HOME] 다우징 값이 바뀌지 않았습니다 ({after}).");
+            else
+            {
+                Plugin.Log.LogInfo($"[HOME] 다우징 {before} -> {after}");
+                if (after)
+                    RelicSparkleColor.ApplyToLoadedSettings(inMap: true);
+            }
+        }
+        catch (Exception e)
+        {
+            Plugin.Log.LogWarning($"[HOME] {e.GetBaseException().Message}");
         }
     }
 }

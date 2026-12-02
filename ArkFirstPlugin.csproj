@@ -4,7 +4,7 @@
     <TargetFramework>net6.0</TargetFramework>
     <AssemblyName>ArkFirstPlugin</AssemblyName>
     <Product>My first plugin</Product>
-    <Version>1.1.1</Version>
+    <Version>1.4.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>latest</LangVersion>
     <RestoreAdditionalProjectSources>
@@ -15,7 +15,7 @@
     <RootNamespace>ArkFirstPlugin</RootNamespace>
     <LocalLib>$(MSBuildProjectDirectory)\lib</LocalLib>
     <InteropDir Condition="'$(ArkOfCharonDir)' != ''">$(ArkOfCharonDir)\BepInEx\interop</InteropDir>
-    <InteropDir Condition="'$(InteropDir)' == '' and Exists('$(LocalLib)\UnityEngine.CoreModule.dll') and Exists('$(LocalLib)\Il2Cppmscorlib.dll') and Exists('$(LocalLib)\Chocolate.Map.dll') and Exists('$(LocalLib)\Chocolate.Common.dll')">$(LocalLib)</InteropDir>
+    <InteropDir Condition="'$(InteropDir)' == '' and Exists('$(LocalLib)\UnityEngine.CoreModule.dll') and Exists('$(LocalLib)\Il2Cppmscorlib.dll') and Exists('$(LocalLib)\Chocolate.Map.dll') and Exists('$(LocalLib)\Chocolate.Common.dll') and Exists('$(LocalLib)\UnityEngine.ParticleSystemModule.dll') and Exists('$(LocalLib)\UnityEngine.VFXModule.dll')">$(LocalLib)</InteropDir>
     <InteropDir Condition="'$(InteropDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\Ark of Charon\BepInEx\interop</InteropDir>
   </PropertyGroup>
 
@@ -24,11 +24,23 @@
     <PackageReference Include="BepInEx.PluginInfoProps" Version="2.*" />
   </ItemGroup>
   <ItemGroup>
+    <Reference Include="0Harmony" Condition="Exists('$(InteropDir)\..\core\0Harmony.dll')">
+      <HintPath>$(InteropDir)\..\core\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="$(InteropDir)\AngooLibrary*.dll">
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>$(InteropDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.VFXModule">
+      <HintPath>$(InteropDir)\UnityEngine.VFXModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ParticleSystemModule">
+      <HintPath>$(InteropDir)\UnityEngine.ParticleSystemModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="Chocolate.Common">
@@ -49,6 +61,8 @@
     <PropertyGroup>
       <AssemblySearchPaths>$(AssemblySearchPaths);$(InteropDir)</AssemblySearchPaths>
     </PropertyGroup>
+    <Error Condition="!Exists('$(InteropDir)\UnityEngine.ParticleSystemModule.dll') Or !Exists('$(InteropDir)\UnityEngine.VFXModule.dll')"
+           Text="반짝임 색상에 필요한 UnityEngine.ParticleSystemModule.dll 또는 UnityEngine.VFXModule.dll을 찾지 못했습니다. 참조 폴더: $(InteropDir). ArkOfCharonDir에 게임 설치 폴더를 지정하세요." />
     <Error Condition="!Exists('$(InteropDir)\UnityEngine.CoreModule.dll') Or !Exists('$(InteropDir)\Il2Cppmscorlib.dll')"
            Text="게임 참조 DLL을 찾지 못했습니다. 확인한 폴더: $(InteropDir) | 필요한 파일: UnityEngine.CoreModule.dll, Il2Cppmscorlib.dll | Steam의 로컬 파일 탐색에서 ArkOfCharon.exe가 있는 폴더를 확인하고 PowerShell의 $env:ArkOfCharonDir에 그 폴더 경로를 지정하세요." />
     <Error Condition="!Exists('$(InteropDir)\Chocolate.Map.dll') Or !Exists('$(InteropDir)\Chocolate.Common.dll')"
